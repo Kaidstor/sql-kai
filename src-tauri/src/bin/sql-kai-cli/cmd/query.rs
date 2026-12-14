@@ -20,8 +20,11 @@ const READ_ONLY_HINT: &str =
 pub struct QueryArgs {
     /// Профиль: имя, id или группа
     pub(crate) alias: String,
+    /// SQL-команда позиционным аргументом (альтернатива -c/--sql)
+    #[arg(value_name = "SQL", conflicts_with_all = ["commands", "files"])]
+    pub(crate) sql: Option<String>,
     /// SQL-команда (можно повторять)
-    #[arg(short = 'c', long = "command", value_name = "SQL")]
+    #[arg(short = 'c', long = "command", alias = "sql", value_name = "SQL")]
     pub(crate) commands: Vec<String>,
     /// Файл с SQL (можно повторять)
     #[arg(short = 'f', long = "file", value_name = "FILE")]
@@ -256,7 +259,11 @@ async fn try_broker_query(a: &QueryArgs, sql: &str) -> Result<Option<ExitCode>, 
 }
 
 pub async fn run(a: QueryArgs) -> Result<ExitCode, AppError> {
-    let sql = input::collect_sql(&a.commands, &a.files)?;
+    let commands = match a.sql.as_ref() {
+        Some(s) => vec![s.clone()],
+        None => a.commands.clone(),
+    };
+    let sql = input::collect_sql(&commands, &a.files)?;
     // Прод-барьер — до выбора пути: подтверждение спрашивается один раз и до
     // того, как поднимутся брокер/holder/туннель. Дальше и брокерный, и
     // автономный путь видят уже выданное разрешение.

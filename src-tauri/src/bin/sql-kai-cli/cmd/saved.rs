@@ -117,6 +117,7 @@ pub async fn run(cmd: SavedCmd) -> Result<ExitCode, AppError> {
                 })?;
             query::run(QueryArgs {
                 alias,
+                sql: None,
                 commands: vec![query.sql.clone()],
                 files: vec![],
                 fmt,

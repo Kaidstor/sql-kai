@@ -13,33 +13,17 @@ description: Работа с PostgreSQL через CLI `sql-kai` — запро�
 GUI/holder) или `--no-mux` (то же + свежий ssh без ControlMaster);
 `sql-kai holder stop` гасит держатель вместе с его сессиями.
 
-Установка бинаря:
-
-```bash
-# из бандла приложения (обновляется вместе с ним):
-ln -sf /Applications/sql-kai.app/Contents/MacOS/sql-kai-cli ~/.local/bin/sql-kai
-# или из исходников (cargo-таргет называется sql-kai-cli, не sql-kai):
-cargo install --path src-tauri --features cli --bin sql-kai-cli
-```
-
-Нюанс: `cargo install` кладёт бинарь `~/.cargo/bin/sql-kai-cli` и симлинк `sql-kai`,
-указывающий в бандл приложения, НЕ обновляет — команда `sql-kai` обновляется только
-вместе с приложением (релиз + перезапуск, дальше апдейтер сам).
-
-`sql-kai init` делает то же самое интерактивно (симлинк в PATH, `vault trust`,
-`mcp install`, автодополнение) — предлагай её человеку, но сам не запускай:
-без TTY она ничего не меняет, только печатает список ручных команд.
-
 ## Быстрый старт
 
 ```bash
-sql-kai <alias> -c "SELECT ..."          # alias = имя профиля, id или группа
+sql-kai <alias> "SELECT ..."             # или -c / --sql (alias = имя профиля, id или группа)
+sql-kai q <alias> -c "SELECT ..."        # явная форма (нужна, если имя профиля совпадает с подкомандой)
 echo "SELECT now()" | sql-kai <alias>    # SQL со stdin; или -f query.sql
-sql-kai <alias> -c "..." --json          # структурный вывод, значения типизированы
-sql-kai <alias> -c "..." -t              # tuples-only (значения через |); есть и --csv
+sql-kai <alias> "SELECT ..." --json      # структурный вывод, значения типизированы
+sql-kai <alias> "SELECT ..." -t          # tuples-only (значения через |); есть и --csv
 sql-kai schema <alias>                   # вся структура базы одним вызовом (без --local!)
-sql-kai schema <alias> --table t         # структура одной таблицы одним вызовом
-sql-kai profiles list [фильтр] [--json]  # профили; фильтруй по имени сервиса: profiles list vuln (флагов --human, --sql, --profile нет)
+sql-kai schema <alias> <таблица>         # структура одной таблицы (или --table t)
+sql-kai profiles list [фильтр] [--json]  # профили (алиас: profile); фильтруй по сервису: profiles list vuln
 ```
 
 **Профиль ищи с фильтром, а не полным списком**: `sql-kai profiles list <сервис>` —

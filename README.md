@@ -43,8 +43,13 @@ Gatekeeper блокирует их наглухо («приложение пов
 CLI `sql-kai` лежит внутри бандла — чтобы он был в PATH и обновлялся вместе с приложением:
 
 ```bash
+# из бандла приложения (обновляется вместе с ним):
 ln -sf /Applications/sql-kai.app/Contents/MacOS/sql-kai-cli ~/.local/bin/sql-kai   # любая папка из PATH
+# или из исходников (cargo-таргет называется sql-kai-cli, не sql-kai):
+cargo install --path src-tauri --features cli --bin sql-kai-cli
 ```
+
+Нюанс: `cargo install` кладёт бинарь `~/.cargo/bin/sql-kai-cli` и симлинк `sql-kai`, указывающий в бандл приложения, не обновляет — команда `sql-kai` обновляется вместе с приложением (релиз + перезапуск, дальше апдейтер сам). Интерактивно настроить PATH, `vault trust`, `mcp install` и автодополнение можно одной командой `sql-kai init`.
 
 ### Скилл для AI-агентов
 

@@ -110,6 +110,7 @@ enum Cmd {
     /// Копия базы профиля в локальном docker + профиль на неё (миграции — не на проде)
     Fork(ForkArgs),
     /// Профили (общие с GUI)
+    #[command(alias = "profile")]
     Profiles {
         #[command(subcommand)]
         cmd: Option<ProfilesCmd>,
@@ -365,5 +366,53 @@ mod tests {
         // явный `q` и флаги коллизией не являются
         assert!(shortcut_hint("q", |_| true).is_none());
         assert!(shortcut_hint("--json", |_| true).is_none());
+    }
+
+    #[test]
+    fn ergonomic_query_profile_and_schema_forms_parse() {
+        let known = subcommand_names();
+
+        // Позиционный SQL: и через `q`, и через шорткат `<alias> "SELECT 1"`
+        for raw in [
+            &["sql-kai", "q", "vuln", "SELECT 1"][..],
+            &["sql-kai", "vuln", "SELECT 1"][..],
+        ] {
+            let cli = Cli::try_parse_from(preprocess(args(raw), &known)).expect("parse");
+            match cli.cmd {
+                Cmd::Query(q) => {
+                    assert_eq!(q.alias, "vuln");
+                    assert_eq!(q.sql.as_deref(), Some("SELECT 1"));
+                    assert!(q.commands.is_empty());
+                }
+                _ => panic!("expected Query"),
+            }
+        }
+
+        // Алиас --sql к -c
+        let cli = Cli::try_parse_from(preprocess(
+            args(&["sql-kai", "q", "vuln", "--sql", "SELECT 2"]),
+            &known,
+        ))
+        .expect("--sql");
+        match cli.cmd {
+            Cmd::Query(q) => assert_eq!(q.commands, vec!["SELECT 2"]),
+            _ => panic!("expected Query"),
+        }
+
+        // Позиционный SQL и -c вместе не смешиваются
+        assert!(Cli::try_parse_from(args(&["sql-kai", "q", "vuln", "SELECT 1", "-c", "SELECT 2"])).is_err());
+
+        // Алиас `profile` -> `profiles`
+        let cli = Cli::try_parse_from(preprocess(args(&["sql-kai", "profile", "list"]), &known))
+            .expect("profile list");
+        assert!(matches!(cli.cmd, Cmd::Profiles { cmd: Some(ProfilesCmd::List { .. }) }));
+
+        // Позиционная таблица в `schema <alias> [table]`
+        let cli = Cli::try_parse_from(args(&["sql-kai", "schema", "vuln", "users"])).expect("schema pos");
+        match cli.cmd {
+            Cmd::Schema(s) => assert_eq!(s.effective_table(), Some("users")),
+            _ => panic!("expected Schema"),
+        }
+        assert!(Cli::try_parse_from(args(&["sql-kai", "schema", "vuln", "users", "--table", "posts"])).is_err());
     }
 }

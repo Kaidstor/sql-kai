@@ -40,6 +40,9 @@ pub(crate) const MAX_ROWS: usize = 100_000;
 pub struct SchemaArgs {
     /// Профиль: имя, id или группа
     alias: String,
+    /// Только эта таблица/вьюха позиционным аргументом (альтернатива --table)
+    #[arg(value_name = "TABLE", conflicts_with = "table")]
+    table_pos: Option<String>,
     /// Только эта схема (можно и системную, например pg_catalog)
     #[arg(long, value_name = "NAME")]
     schema: Option<String>,
@@ -298,8 +301,15 @@ pub(crate) fn resolve_target(
     Ok((s, Some(t)))
 }
 
+impl SchemaArgs {
+    pub(crate) fn effective_table(&self) -> Option<&str> {
+        self.table.as_deref().or(self.table_pos.as_deref())
+    }
+}
+
 pub async fn run(a: SchemaArgs) -> Result<ExitCode, AppError> {
-    let (schema, table) = resolve_target(a.schema.clone(), a.table.clone())?;
+    let (schema, table) =
+        resolve_target(a.schema.clone(), a.effective_table().map(str::to_string))?;
     let opts = db::SchemaOptions {
         schema,
         table,
