@@ -482,7 +482,7 @@ pub fn run() {
             acp::acp_kill,
             acp::acp_installed_version,
         ])
-        .build(tauri::generate_context!())
+        .build(tauri::tauri_build_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             match event {

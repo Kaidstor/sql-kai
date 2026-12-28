@@ -1,9 +1,12 @@
 {
   "compilerOptions": {
+    "allowJs": true,
+    "outDir": "./node_modules/.tmp/tsconfig.node",
+    "emitDeclarationOnly": true,
     "composite": true,
     "skipLibCheck": true,
     "module": "ESNext",
     "moduleResolution": "bundler"
   },
-  "include": ["vite.config.ts"]
+  "include": ["vite.config.ts", "scripts/stable-dist.mjs"]
 }

@@ -1,3 +1,4 @@
 fn main() {
-    tauri_build::build()
+    let attributes = tauri_build::Attributes::new().codegen(tauri_build::CodegenContext::new());
+    tauri_build::try_build(attributes).expect("failed to generate Tauri context");
 }
