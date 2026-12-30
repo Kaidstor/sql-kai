@@ -69,7 +69,7 @@ use cmd::vault::VaultCmd;
         1  сервер ответил отказом: ошибка SQL (db, read_only), откат оставленной\n     \
            транзакции (refused), обрыв сессии (connection_lost), прочие отказы (app);\n     \
            history --scan — в истории найдены секреты (secrets_found);\n     \
-           diff — в результатах есть расхождения (в --json error: null)\n  \
+           diff — в результатах есть расхождения или выборка усечена (в --json error: null)\n  \
         2  аргументы (usage: алиас подходит нескольким профилям, нет SQL), настройки\n     \
            (config: vault не создан, нет sec, TLS-файлы профиля), доступ (auth: vault\n     \
            заперт, пароль не подошёл или не задан), сеть (network: отказ в\n     \
@@ -229,6 +229,29 @@ fn subcommand_path(args: &[OsString]) -> String {
     path.join(" ")
 }
 
+fn has_flag_before_dd(args: &[OsString], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter().skip(1).take_while(|a| *a != "--").any(|a| {
+        let s = a.to_string_lossy();
+        s == flag || s.starts_with(&prefix)
+    })
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+                )
+        })
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Короткие подсказки для частых промахов с флагами: `--local` на прямых
 /// подкомандах, смешивание способов передачи SQL в `q`, `--query` и `--table`.
 fn parse_error_hint(err: &clap::Error, args: &[OsString]) -> Option<String> {
@@ -242,38 +265,43 @@ fn parse_error_hint(err: &clap::Error, args: &[OsString]) -> Option<String> {
             let arg = invalid.as_deref().unwrap_or("");
             if DIRECT_CMDS.contains(&cmd.as_str())
                 && (arg == "--local" || arg.starts_with("--local="))
+                && has_flag_before_dd(args, "--local")
             {
                 let mut fixed = vec!["sql-kai".to_string()];
                 let mut after_dd = false;
+                let mut removed = false;
                 for a in args.iter().skip(1) {
                     let s = a.to_string_lossy();
                     if !after_dd && s == "--" {
                         after_dd = true;
                     }
                     if !after_dd && (s == "--local" || s.starts_with("--local=")) {
+                        removed = true;
                         continue;
                     }
-                    if s.is_empty() || s.chars().any(char::is_whitespace) {
-                        fixed.push(format!(
-                            "\"{}\"",
-                            s.replace('\\', "\\\\").replace('"', "\\\"")
-                        ));
-                    } else {
-                        fixed.push(s.into_owned());
-                    }
+                    fixed.push(shell_quote(&s));
+                }
+                if !removed {
+                    return None;
                 }
                 return Some(format!(
                     "подсказка: `sql-kai {cmd}` всегда подключается напрямую без GUI/holder — убери `--local`: {}",
                     fixed.join(" ")
                 ));
             }
-            if cmd == "q" && (arg == "--query" || arg.starts_with("--query=")) {
+            if cmd == "q"
+                && (arg == "--query" || arg.starts_with("--query="))
+                && has_flag_before_dd(args, "--query")
+            {
                 return Some(
                     "подсказка: для передачи SQL используй `-c`/`--sql` или позиционный аргумент: sql-kai q <alias> -c \"…\""
                         .to_string(),
                 );
             }
-            if cmd == "tables" && (arg == "--table" || arg.starts_with("--table=")) {
+            if cmd == "tables"
+                && (arg == "--table" || arg.starts_with("--table="))
+                && has_flag_before_dd(args, "--table")
+            {
                 return Some(
                     "подсказка: для структуры конкретной таблицы используй `sql-kai schema <alias> <table_name>`"
                         .to_string(),
@@ -587,5 +615,62 @@ mod tests {
                 .contains("sql-kai schema demo --json")),
             "{json_out}"
         );
+
+        // После `--` позиционные значения не триггерят ложную подсказку
+        for raw_after_dd in [
+            &["sql-kai", "tables", "demo", "--", "--local"][..],
+            &["sql-kai", "tables", "demo", "--", "--table"][..],
+            &["sql-kai", "q", "demo", "SELECT 1", "--", "--query"][..],
+        ] {
+            let prepared = preprocess(args(raw_after_dd), &known);
+            let err_dd = Cli::command().try_get_matches_from(&prepared).unwrap_err();
+            assert!(
+                parse_error_hint(&err_dd, &prepared).is_none(),
+                "ложная подсказка после `--`: {raw_after_dd:?}"
+            );
+        }
+
+        // Аргументы с `$1`, обратными кавычками и скобками экранируются одинарными кавычками
+        let raw_shell = preprocess(
+            args(&[
+                "sql-kai",
+                "exec",
+                "host",
+                "-c",
+                "SELECT(1), $1, `id`",
+                "--local",
+            ]),
+            &known,
+        );
+        let err_shell = Cli::command().try_get_matches_from(&raw_shell).unwrap_err();
+        let hint_shell = parse_error_hint(&err_shell, &raw_shell).expect("подсказка для exec");
+        assert!(
+            hint_shell.contains("'SELECT(1), $1, `id`'"),
+            "небезопасное экранирование: {hint_shell}"
+        );
+
+        // Конфликт --left-json с --left и лимит --max-rows на diff
+        assert!(Cli::try_parse_from(args(&[
+            "sql-kai",
+            "diff",
+            "--left-json",
+            "a.json",
+            "--left",
+            "demo",
+            "--right-json",
+            "b.json",
+        ]))
+        .is_err());
+        assert!(Cli::try_parse_from(args(&[
+            "sql-kai",
+            "diff",
+            "--left-json",
+            "a.json",
+            "--right-json",
+            "b.json",
+            "--max-rows",
+            "100001",
+        ]))
+        .is_err());
     }
 }

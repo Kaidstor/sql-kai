@@ -21,14 +21,27 @@ use sql_kai_lib::error::AppError;
 use crate::{broker_client, envelope, output, redact, session};
 
 const REDACTED_CHANGED: &str = "[redacted:changed]";
+const MAX_ROWS_CAP: usize = 100_000;
+
+fn parse_max_rows(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("ожидалось целое число 1..={MAX_ROWS_CAP}"))?;
+    if !(1..=MAX_ROWS_CAP).contains(&n) {
+        return Err(format!(
+            "значение должно быть в диапазоне 1..={MAX_ROWS_CAP} (потолок сервера сессий)"
+        ));
+    }
+    Ok(n)
+}
 
 #[derive(Args)]
 pub struct DiffArgs {
     /// JSON-снимок левой стороны (вывод `sql-kai q --json` или `{columns, rows}`)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["left_sql", "left_file"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["left", "left_sql", "left_file"])]
     pub(crate) left_json: Option<PathBuf>,
     /// JSON-снимок правой стороны (вывод `sql-kai q --json` или `{columns, rows}`)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["right_sql", "right_file"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["right", "right_sql", "right_file"])]
     pub(crate) right_json: Option<PathBuf>,
     /// Общий профиль для обеих сторон (когда не заданы --left / --right)
     #[arg(long, value_name = "ALIAS")]
@@ -57,8 +70,8 @@ pub struct DiffArgs {
     /// Сравнивать только общие колонки (пропуская несовпадающие с предупреждением)
     #[arg(long)]
     pub(crate) common_columns: bool,
-    /// Максимум строк на сторону в онлайн-режиме
-    #[arg(long, default_value_t = 1000, value_name = "N")]
+    /// Максимум строк на сторону в онлайн-режиме (1..=100000)
+    #[arg(long, default_value_t = 1000, value_name = "N", value_parser = parse_max_rows)]
     pub(crate) max_rows: usize,
     /// Максимум расхождений в выводе (0 — без лимита)
     #[arg(long, default_value_t = 50, value_name = "N")]
@@ -314,14 +327,23 @@ fn pick_result_from_slice<'a>(results: &'a [Value], label: &str) -> Result<&'a V
             "{label}: массив .data.results пуст"
         )));
     }
-    Ok(results
+    let with_cols: Vec<&Value> = results
         .iter()
-        .find(|r| {
+        .filter(|r| {
             r.get("columns")
                 .and_then(Value::as_array)
                 .is_some_and(|c| !c.is_empty())
         })
-        .unwrap_or(&results[0]))
+        .collect();
+    match with_cols.len() {
+        0 => Err(AppError::Usage(format!(
+            "{label}: результат не содержит колонок (возможно, это не SELECT)"
+        ))),
+        1 => Ok(with_cols[0]),
+        n => Err(AppError::Usage(format!(
+            "{label}: найдено {n} наборов результатов с колонками — diff сравнивает один SELECT на сторону"
+        ))),
+    }
 }
 
 fn parse_result_value(val: &Value, label: &str) -> Result<DiffTable, AppError> {
@@ -378,9 +400,65 @@ fn parse_result_value(val: &Value, label: &str) -> Result<DiffTable, AppError> {
     })
 }
 
-/// Каноническая сериализация JSON-значения с отсортированными ключами объектов.
-/// Нужна, чтобы `{"a":1,"b":2}` и `{"b":2,"a":1}` (при `preserve_order` у
-/// serde_json) имели одинаковый отпечаток и одинаковый SHA-256.
+/// Точная десятичная нормализация JSON-числа без конвертации в `f64`
+/// (из-за `serde_json/arbitrary_precision` токены `1`, `1.00`, `1e0` хранятся
+/// по-разному, а большие INT8/NUMERIC нельзя округлять через float).
+/// Все равные числа приводятся к единственной канонической форме `±d(.ddd)?e<exp>`,
+/// все нули (`0`, `-0.0`, `0e5`) — к `"0"`.
+fn normalize_json_number(raw: &str) -> String {
+    let (neg, rest) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    let exp: i128 = match exp_str {
+        Some(s) => match s.parse::<i128>() {
+            Ok(v) => v,
+            Err(_) => return raw.to_string(),
+        },
+        None => 0,
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return raw.to_string();
+    }
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+
+    let Some(first_nz) = digits.bytes().position(|b| b != b'0') else {
+        return "0".to_string();
+    };
+    let last_nz = digits.bytes().rposition(|b| b != b'0').unwrap();
+    let sig = &digits[first_nz..=last_nz];
+    let Some(norm_exp) = (int_part.len() as i128)
+        .checked_sub(1)
+        .and_then(|v| v.checked_sub(first_nz as i128))
+        .and_then(|v| v.checked_add(exp))
+    else {
+        return raw.to_string();
+    };
+
+    let sign = if neg { "-" } else { "" };
+    if sig.len() == 1 {
+        format!("{sign}{sig}e{norm_exp}")
+    } else {
+        format!("{sign}{}.{}e{norm_exp}", &sig[..1], &sig[1..])
+    }
+}
+
+/// Каноническая сериализация JSON-значения с отсортированными ключами объектов
+/// и десятичной нормализацией чисел.
 fn canonical_json(v: &Value) -> String {
     match v {
         Value::Object(map) => {
@@ -409,6 +487,7 @@ fn canonical_json(v: &Value) -> String {
             out.push(']');
             out
         }
+        Value::Number(n) => normalize_json_number(&n.to_string()),
         _ => serde_json::to_string(v).expect("json scalar serializes"),
     }
 }
@@ -486,9 +565,26 @@ fn build_key_map(
 fn format_value_inline(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_string(),
+        Value::String(s) if s.is_empty() || s == "NULL" => {
+            serde_json::to_string(v).unwrap_or_else(|_| format!("\"{s}\""))
+        }
         Value::String(s) => s.clone(),
         _ => serde_json::to_string(v).unwrap_or_else(|_| v.to_string()),
     }
+}
+
+fn format_change_pair(left: &Value, right: &Value) -> (String, String) {
+    let quote_strings = std::mem::discriminant(left) != std::mem::discriminant(right)
+        && !left.is_null()
+        && !right.is_null();
+    let fmt = |v: &Value| {
+        if quote_strings && v.is_string() {
+            serde_json::to_string(v).unwrap_or_else(|_| format_value_inline(v))
+        } else {
+            format_value_inline(v)
+        }
+    };
+    (fmt(left), fmt(right))
 }
 
 fn format_key_inline(key_map: &Map<String, Value>) -> String {
@@ -801,7 +897,7 @@ pub(crate) fn compute_diff(
     let total_diffs = changed_count + only_left_count + only_right_count;
     let shown_diffs = changed.len() + only_left.len() + only_right.len();
     let report = DiffReport {
-        equal: total_diffs == 0,
+        equal: total_diffs == 0 && !incomplete,
         incomplete,
         mode,
         columns,
@@ -823,20 +919,29 @@ pub(crate) fn compute_diff(
 
 pub(crate) fn render_text(report: &DiffReport, max_diffs: usize) -> String {
     let mut lines = Vec::new();
-    let incomplete_mark = if report.incomplete {
-        " (НЕПОЛНОЕ СРАВНЕНИЕ — выборка усечена)"
-    } else {
-        ""
-    };
+    let total_diffs = report.changed_count + report.only_left_count + report.only_right_count;
     if report.equal {
         lines.push(format!(
-            "совпадают{incomplete_mark}: {} строк (колонок: {})",
+            "совпадают: {} строк (колонок: {})",
+            report.matched,
+            report.columns.len()
+        ));
+        return lines.join("\n");
+    }
+    if total_diffs == 0 && report.incomplete {
+        lines.push(format!(
+            "неполное сравнение — выборка усечена, совпадение не подтверждено (совпало {} загруженных строк, колонок: {}); увеличь --max-rows",
             report.matched,
             report.columns.len()
         ));
         return lines.join("\n");
     }
 
+    let incomplete_mark = if report.incomplete {
+        " (НЕПОЛНОЕ СРАВНЕНИЕ — выборка усечена)"
+    } else {
+        ""
+    };
     lines.push(format!(
         "есть расхождения{incomplete_mark}: совпало {}, изменено {}, только слева {}, только справа {}",
         report.matched, report.changed_count, report.only_left_count, report.only_right_count
@@ -848,12 +953,8 @@ pub(crate) fn render_text(report: &DiffReport, max_diffs: usize) -> String {
         for row in &report.changed {
             lines.push(format!("  ~ {}", format_key_inline(&row.key)));
             for ch in &row.changes {
-                lines.push(format!(
-                    "      {}: {} -> {}",
-                    ch.column,
-                    format_value_inline(&ch.left),
-                    format_value_inline(&ch.right)
-                ));
+                let (l_str, r_str) = format_change_pair(&ch.left, &ch.right);
+                lines.push(format!("      {}: {l_str} -> {r_str}", ch.column));
             }
         }
     }
@@ -921,16 +1022,36 @@ enum OnlineQuery {
     Failed(ExitCode),
 }
 
+fn report_server_messages(
+    notices: &[db::Notice],
+    dropped: u64,
+    left: Option<db::TxLeftover>,
+    error: Option<&str>,
+) {
+    for line in db::server_message_lines(notices, dropped, 0, left, error) {
+        eprintln!("{line}");
+    }
+}
+
 async fn run_online_read_only(
     a: &DiffArgs,
     alias: &str,
     sql: &str,
     side_label: &str,
 ) -> Result<OnlineQuery, AppError> {
-    let max_rows = a.max_rows.max(1);
+    let max_rows = a.max_rows.clamp(1, MAX_ROWS_CAP);
     if !a.local && !a.no_mux && a.password_env.is_none() && !a.from_sec && a.sec_key.is_none() {
         if let Some(mut b) = broker_client::connect_any().await {
-            let profile = session::resolve_profile(alias)?;
+            let profile = match session::resolve_profile(alias) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(OnlineQuery::Failed(envelope::fail(
+                        e.code(),
+                        &format!("{side_label}: {e}"),
+                        &[],
+                    )));
+                }
+            };
             if a.verbose {
                 match b.via {
                     broker_client::Via::Gui => eprintln!(
@@ -954,13 +1075,24 @@ async fn run_online_read_only(
             };
             match outcome {
                 Ok(res) => {
+                    report_server_messages(&res.exec.notices, res.exec.notices_dropped, None, None);
                     let types = res.column_types.map(wire_types).unwrap_or_default();
                     let (table, warnings) = exec_to_table(&res.exec, &types, side_label)?;
                     return Ok(OnlineQuery::Done(table, warnings));
                 }
                 Err(broker_client::BrokerError::Query {
-                    message, sqlstate, ..
+                    message,
+                    sqlstate,
+                    notices,
+                    notices_dropped,
+                    tx_rolled_back,
                 }) => {
+                    report_server_messages(
+                        &notices,
+                        notices_dropped,
+                        tx_rolled_back,
+                        Some(&message),
+                    );
                     let kind = match sqlstate.as_deref() {
                         Some("25006") => "read_only",
                         Some(_) => "db",
@@ -990,7 +1122,7 @@ async fn run_online_read_only(
         }
     }
 
-    let (_, connected) = session::open_for(
+    let (_, connected) = match session::open_for(
         alias,
         session::PwSource {
             env: a.password_env.as_deref(),
@@ -1001,10 +1133,35 @@ async fn run_online_read_only(
         a.verbose,
         !a.no_mux,
     )
-    .await?;
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(OnlineQuery::Failed(envelope::fail(
+                e.code(),
+                &format!("{side_label}: {e}"),
+                &[],
+            )));
+        }
+    };
 
     let client = &connected.session.client;
-    let exec = db::execute_read_only(client, sql, max_rows).await?;
+    let exec_res = db::execute_read_only(client, sql, max_rows).await;
+    let notices = connected.session.notices.take();
+    let exec = match exec_res {
+        Ok(exec) => {
+            report_server_messages(&notices.notices, notices.dropped, None, None);
+            exec
+        }
+        Err(e) => {
+            report_server_messages(&notices.notices, notices.dropped, None, None);
+            return Ok(OnlineQuery::Failed(envelope::fail(
+                e.code(),
+                &format!("{side_label}: {e}"),
+                &[],
+            )));
+        }
+    };
     let types = db::statement_column_types(client, sql).await;
     let (table, warnings) = exec_to_table(&exec, &types, side_label)?;
     Ok(OnlineQuery::Done(table, warnings))
@@ -1199,11 +1356,11 @@ mod tests {
     }
 
     #[test]
-    fn truncated_input_marks_report_incomplete_with_warning() {
+    fn truncated_input_marks_report_incomplete_and_not_equal() {
         let left = table(&["id"], vec![vec![json!(1)]], true);
         let right = table(&["id"], vec![vec![json!(1)]], false);
         let out = compute_diff(&left, &right, &DiffOptions::default()).unwrap();
-        assert!(out.report.equal);
+        assert!(!out.report.equal);
         assert!(out.report.incomplete);
         assert!(
             out.warnings.iter().any(|w| w.contains("неполный")),
@@ -1211,18 +1368,90 @@ mod tests {
             out.warnings
         );
         let text = render_text(&out.report, 50);
-        assert!(text.contains("НЕПОЛНОЕ"), "{text}");
+        assert!(text.contains("неполное сравнение"), "{text}");
+        assert!(text.contains("--max-rows"), "{text}");
+    }
+
+    #[test]
+    fn canonical_json_normalizes_numbers_jsonb_keys_and_distinguishes_types() {
+        let left = table(
+            &["id", "amt", "zero", "big", "meta"],
+            vec![vec![
+                json!(1),
+                serde_json::from_str("1.00").unwrap(),
+                serde_json::from_str("-0.0").unwrap(),
+                serde_json::from_str("9007199254740993").unwrap(),
+                json!({"b": 2, "a": 1}),
+            ]],
+            false,
+        );
+        let right = table(
+            &["id", "amt", "zero", "big", "meta"],
+            vec![vec![
+                serde_json::from_str("1e0").unwrap(),
+                serde_json::from_str("10e-1").unwrap(),
+                json!(0),
+                serde_json::from_str("9007199254740993.00").unwrap(),
+                json!({"a": 1, "b": 2}),
+            ]],
+            false,
+        );
+        let out = compute_diff(&left, &right, &DiffOptions::default()).unwrap();
+        assert!(out.report.equal);
+
+        // Большие целые > 2^53 не теряют точность (не округляются через f64)
+        let big_a = table(
+            &["n"],
+            vec![vec![serde_json::from_str("9007199254740993").unwrap()]],
+            false,
+        );
+        let big_b = table(
+            &["n"],
+            vec![vec![serde_json::from_str("9007199254740992").unwrap()]],
+            false,
+        );
+        assert!(
+            !compute_diff(&big_a, &big_b, &DiffOptions::default())
+                .unwrap()
+                .report
+                .equal
+        );
+
+        // NULL vs "" и 1 vs "1" различаются и не выглядят одинаково в тексте
+        let typed_l = table(
+            &["id", "a", "b", "c"],
+            vec![vec![json!(1), Value::Null, json!(1), json!(true)]],
+            false,
+        );
+        let typed_r = table(
+            &["id", "a", "b", "c"],
+            vec![vec![json!(1), json!(""), json!("1"), json!("true")]],
+            false,
+        );
+        let opts = DiffOptions {
+            key_columns: vec!["id".into()],
+            ..Default::default()
+        };
+        let typed_out = compute_diff(&typed_l, &typed_r, &opts).unwrap();
+        assert!(!typed_out.report.equal);
+        let text = render_text(&typed_out.report, 50);
+        assert!(text.contains("a: NULL -> \"\""), "{text}");
+        assert!(text.contains("b: 1 -> \"1\""), "{text}");
+        assert!(text.contains("c: true -> \"true\""), "{text}");
     }
 
     #[test]
     fn sensitive_column_change_is_detected_without_leaking_canary() {
         let canary_left = "CANARY_SECRET_ALPHA_9981";
         let canary_right = "CANARY_SECRET_BETA_7742";
+        let canary_only = "CANARY_SECRET_ONLY_3319";
         let left = table(
             &["id", "password_hash"],
             vec![
                 vec![json!(1), json!(canary_left)],
                 vec![json!(2), json!("SAME_SECRET_551")],
+                vec![json!(3), Value::Null],
+                vec![json!(4), json!(canary_only)],
             ],
             false,
         );
@@ -1231,6 +1460,8 @@ mod tests {
             vec![
                 vec![json!(1), json!(canary_right)],
                 vec![json!(2), json!("SAME_SECRET_551")],
+                vec![json!(3), json!(canary_right)],
+                vec![json!(5), json!(canary_only)],
             ],
             false,
         );
@@ -1242,10 +1473,25 @@ mod tests {
         let out = compute_diff(&left, &right, &opts).unwrap();
         assert!(!out.report.equal);
         assert_eq!(out.report.matched, 1);
-        assert_eq!(out.report.changed_count, 1);
+        assert_eq!(out.report.changed_count, 2);
+        assert_eq!(out.report.only_left_count, 1);
+        assert_eq!(out.report.only_right_count, 1);
         assert_eq!(
             out.report.changed[0].changes[0].right,
             json!(REDACTED_CHANGED)
+        );
+        assert_eq!(out.report.changed[1].changes[0].left, Value::Null);
+        assert_eq!(
+            out.report.changed[1].changes[0].right,
+            json!(redact::REDACTED)
+        );
+        assert_eq!(
+            out.report.only_left[0]["password_hash"],
+            json!(redact::REDACTED)
+        );
+        assert_eq!(
+            out.report.only_right[0]["password_hash"],
+            json!(redact::REDACTED)
         );
         assert!(
             out.warnings.iter().any(|w| w.contains("password_hash")),
@@ -1255,14 +1501,38 @@ mod tests {
 
         let text = render_text(&out.report, 50);
         let json_str = serde_json::to_string(&out.report).unwrap();
-        for leaked in [canary_left, canary_right, "SAME_SECRET_551"] {
+        for leaked in [canary_left, canary_right, canary_only, "SAME_SECRET_551"] {
             assert!(!text.contains(leaked), "утечка в тексте: {text}");
             assert!(!json_str.contains(leaked), "утечка в JSON: {json_str}");
         }
+
+        // Чувствительный --key с дубликатом не утекает даже в текст ошибки
+        let dup_secret = "CANARY_DUP_TOKEN_8821";
+        let dup_tbl = table(
+            &["api_token", "v"],
+            vec![
+                vec![json!(dup_secret), json!(1)],
+                vec![json!(dup_secret), json!(2)],
+            ],
+            false,
+        );
+        let dup_err = compute_diff(
+            &dup_tbl,
+            &dup_tbl,
+            &DiffOptions {
+                key_columns: vec!["api_token".into()],
+                redact: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code(), "usage");
+        assert!(!dup_err.to_string().contains(dup_secret), "{dup_err}");
+        assert!(dup_err.to_string().contains(redact::REDACTED), "{dup_err}");
     }
 
     #[test]
-    fn offline_json_parses_envelope_and_raw_and_rejects_error_envelope() {
+    fn offline_json_parses_envelope_and_raw_and_rejects_invalid_shapes() {
         let dir = std::env::temp_dir().join(format!("sql-kai-diff-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1278,12 +1548,10 @@ mod tests {
                 "command": "q",
                 "exit": 0,
                 "data": {
-                    "results": [{
-                        "columns": ["id", "name"],
-                        "rows": [[1, "alice"]],
-                        "rowsAffected": null,
-                        "truncated": false
-                    }],
+                    "results": [
+                        {"columns": [], "rows": [], "rowsAffected": null, "truncated": false},
+                        {"columns": ["id", "name"], "rows": [[1, "alice"]], "rowsAffected": null, "truncated": false}
+                    ],
                     "durationMs": 5
                 },
                 "error": null
@@ -1323,6 +1591,43 @@ mod tests {
         assert_eq!(err.code(), "usage");
         assert!(err.to_string().contains("relation does not exist"), "{err}");
 
+        // Пустой results, два SELECT в одном батче и не-объект отвергаются как usage
+        let empty_res = parse_json_table(
+            &json!({"v": 1, "data": {"results": []}, "error": null}).to_string(),
+            "empty.json",
+        )
+        .unwrap_err();
+        assert_eq!(empty_res.code(), "usage");
+
+        let multi_res = parse_json_table(
+            &json!({
+                "v": 1,
+                "data": {
+                    "results": [
+                        {"columns": ["a"], "rows": [[1]], "truncated": false},
+                        {"columns": ["b"], "rows": [[2]], "truncated": false}
+                    ]
+                },
+                "error": null
+            })
+            .to_string(),
+            "multi.json",
+        )
+        .unwrap_err();
+        assert_eq!(multi_res.code(), "usage");
+        assert!(multi_res.to_string().contains("2"), "{multi_res}");
+
+        let non_obj = parse_json_table("[1, 2]", "arr.json").unwrap_err();
+        assert_eq!(non_obj.code(), "usage");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_rows_parser_enforces_broker_bounds() {
+        assert_eq!(parse_max_rows("1").unwrap(), 1);
+        assert_eq!(parse_max_rows("100000").unwrap(), 100_000);
+        assert!(parse_max_rows("0").is_err());
+        assert!(parse_max_rows("100001").is_err());
     }
 }
