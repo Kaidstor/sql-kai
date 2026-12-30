@@ -20,10 +20,12 @@ mod session;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use clap::error::{ContextKind, ErrorKind};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use sql_kai_lib::error::AppError;
 
 use cmd::completion::CompletionArgs;
+use cmd::diff::DiffArgs;
 use cmd::discover::DiscoverArgs;
 use cmd::doctor::DoctorArgs;
 use cmd::exec::ExecArgs;
@@ -66,7 +68,8 @@ use cmd::vault::VaultCmd;
         0  сделано\n  \
         1  сервер ответил отказом: ошибка SQL (db, read_only), откат оставленной\n     \
            транзакции (refused), обрыв сессии (connection_lost), прочие отказы (app);\n     \
-           history --scan — в истории найдены секреты (secrets_found)\n  \
+           history --scan — в истории найдены секреты (secrets_found);\n     \
+           diff — в результатах есть расхождения (в --json error: null)\n  \
         2  аргументы (usage: алиас подходит нескольким профилям, нет SQL), настройки\n     \
            (config: vault не создан, нет sec, TLS-файлы профиля), доступ (auth: vault\n     \
            заперт, пароль не подошёл или не задан), сеть (network: отказ в\n     \
@@ -98,6 +101,8 @@ enum Cmd {
     /// Выполнить SQL в базе профиля (sql-kai <alias> — то же самое)
     #[command(name = "q", alias = "query")]
     Query(QueryArgs),
+    /// Read-only сравнение результатов двух запросов или JSON-снимков
+    Diff(DiffArgs),
     /// Прямой режим без профиля: ssh <alias> -> docker exec psql
     Exec(ExecArgs),
     /// Журнал postgres-сервера профиля (ssh -> docker logs контейнера)
@@ -224,38 +229,126 @@ fn subcommand_path(args: &[OsString]) -> String {
     path.join(" ")
 }
 
+/// Короткие подсказки для частых промахов с флагами: `--local` на прямых
+/// подкомандах, смешивание способов передачи SQL в `q`, `--query` и `--table`.
+fn parse_error_hint(err: &clap::Error, args: &[OsString]) -> Option<String> {
+    const DIRECT_CMDS: &[&str] = &[
+        "schema", "tables", "columns", "ddl", "indexes", "doctor", "logs", "exec",
+    ];
+    let cmd = subcommand_path(args);
+    let invalid = err.get(ContextKind::InvalidArg).map(ToString::to_string);
+    match err.kind() {
+        ErrorKind::UnknownArgument => {
+            let arg = invalid.as_deref().unwrap_or("");
+            if DIRECT_CMDS.contains(&cmd.as_str())
+                && (arg == "--local" || arg.starts_with("--local="))
+            {
+                let mut fixed = vec!["sql-kai".to_string()];
+                let mut after_dd = false;
+                for a in args.iter().skip(1) {
+                    let s = a.to_string_lossy();
+                    if !after_dd && s == "--" {
+                        after_dd = true;
+                    }
+                    if !after_dd && (s == "--local" || s.starts_with("--local=")) {
+                        continue;
+                    }
+                    if s.is_empty() || s.chars().any(char::is_whitespace) {
+                        fixed.push(format!(
+                            "\"{}\"",
+                            s.replace('\\', "\\\\").replace('"', "\\\"")
+                        ));
+                    } else {
+                        fixed.push(s.into_owned());
+                    }
+                }
+                return Some(format!(
+                    "подсказка: `sql-kai {cmd}` всегда подключается напрямую без GUI/holder — убери `--local`: {}",
+                    fixed.join(" ")
+                ));
+            }
+            if cmd == "q" && (arg == "--query" || arg.starts_with("--query=")) {
+                return Some(
+                    "подсказка: для передачи SQL используй `-c`/`--sql` или позиционный аргумент: sql-kai q <alias> -c \"…\""
+                        .to_string(),
+                );
+            }
+            if cmd == "tables" && (arg == "--table" || arg.starts_with("--table=")) {
+                return Some(
+                    "подсказка: для структуры конкретной таблицы используй `sql-kai schema <alias> <table_name>`"
+                        .to_string(),
+                );
+            }
+            None
+        }
+        ErrorKind::ArgumentConflict if cmd == "q" => {
+            let text = err.to_string();
+            let involves_sql =
+                text.contains("<SQL>") || text.contains("--command") || text.contains("--file");
+            involves_sql.then(|| {
+                "подсказка: передай SQL одним способом: позиционным аргументом, через `-c/--sql` или через `-f`"
+                    .to_string()
+            })
+        }
+        _ => None,
+    }
+}
+
+fn render_parse_error_json(
+    err: &clap::Error,
+    args: &[OsString],
+    profile_exists: impl FnOnce(&str) -> bool,
+) -> String {
+    let code = err.exit_code().clamp(0, 255) as u8;
+    let command = subcommand_path(args);
+    let hints = collect_parse_hints(err, args, profile_exists);
+    envelope::render_failure(
+        &command,
+        code,
+        "usage",
+        &envelope::usage_message(err),
+        &hints,
+    )
+}
+
+fn collect_parse_hints(
+    err: &clap::Error,
+    args: &[OsString],
+    profile_exists: impl FnOnce(&str) -> bool,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    if let Some(h) = parse_error_hint(err, args) {
+        hints.push(h);
+    }
+    if let Some(h) = args
+        .get(1)
+        .and_then(|first| shortcut_hint(&first.to_string_lossy(), profile_exists))
+    {
+        hints.push(h);
+    }
+    hints
+}
+
 /// clap печатает ошибку разбора (и --help/--version) сам; мы дописываем к ней
-/// подсказку про заслонённый профиль и повторяем его код выхода. Под `--json`
-/// ошибка разбора уходит конвертом с `kind: usage`.
+/// подсказки и повторяем его код выхода. Под `--json` ошибка разбора уходит
+/// конвертом с `kind: usage`.
 fn report_parse_error(err: clap::Error, args: &[OsString]) -> ExitCode {
     let code = err.exit_code().clamp(0, 255) as u8;
-    let hint = if err.use_stderr() {
-        args.get(1).and_then(|first| {
-            shortcut_hint(&first.to_string_lossy(), |alias| {
-                let profiles = sql_kai_lib::store::load_profiles().unwrap_or_default();
-                !session::filter_profiles(&profiles, alias).is_empty()
-            })
-        })
-    } else {
-        None
+    let profile_exists = |alias: &str| {
+        let profiles = sql_kai_lib::store::load_profiles().unwrap_or_default();
+        !session::filter_profiles(&profiles, alias).is_empty()
     };
     if err.use_stderr() && envelope::argv_wants_json(args) {
-        let command = subcommand_path(args);
-        let hints: Vec<String> = hint.into_iter().collect();
-        println!(
-            "{}",
-            envelope::render_failure(
-                &command,
-                code,
-                "usage",
-                &envelope::usage_message(&err),
-                &hints
-            )
-        );
+        println!("{}", render_parse_error_json(&err, args, profile_exists));
         return ExitCode::from(code);
     }
+    let hints = if err.use_stderr() {
+        collect_parse_hints(&err, args, profile_exists)
+    } else {
+        Vec::new()
+    };
     let _ = err.print();
-    if let Some(hint) = hint {
+    for hint in hints {
         eprintln!("\n{hint}");
     }
     ExitCode::from(code)
@@ -292,6 +385,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
         Cmd::Init(a) => cmd::init::run(a).await,
         Cmd::Completion(a) => cmd::completion::run(a),
         Cmd::Query(a) => cmd::query::run(a).await,
+        Cmd::Diff(a) => cmd::diff::run(a).await,
         Cmd::Exec(a) => cmd::exec::run(a),
         Cmd::Logs(a) => cmd::logs::run(a),
         Cmd::Discover(a) => cmd::discover::run(a).await,
@@ -400,19 +494,98 @@ mod tests {
         }
 
         // Позиционный SQL и -c вместе не смешиваются
-        assert!(Cli::try_parse_from(args(&["sql-kai", "q", "vuln", "SELECT 1", "-c", "SELECT 2"])).is_err());
+        assert!(Cli::try_parse_from(args(&[
+            "sql-kai", "q", "vuln", "SELECT 1", "-c", "SELECT 2"
+        ]))
+        .is_err());
 
         // Алиас `profile` -> `profiles`
         let cli = Cli::try_parse_from(preprocess(args(&["sql-kai", "profile", "list"]), &known))
             .expect("profile list");
-        assert!(matches!(cli.cmd, Cmd::Profiles { cmd: Some(ProfilesCmd::List { .. }) }));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Profiles {
+                cmd: Some(ProfilesCmd::List { .. })
+            }
+        ));
 
         // Позиционная таблица в `schema <alias> [table]`
-        let cli = Cli::try_parse_from(args(&["sql-kai", "schema", "vuln", "users"])).expect("schema pos");
+        let cli =
+            Cli::try_parse_from(args(&["sql-kai", "schema", "vuln", "users"])).expect("schema pos");
         match cli.cmd {
             Cmd::Schema(s) => assert_eq!(s.effective_table(), Some("users")),
             _ => panic!("expected Schema"),
         }
-        assert!(Cli::try_parse_from(args(&["sql-kai", "schema", "vuln", "users", "--table", "posts"])).is_err());
+        assert!(Cli::try_parse_from(args(&[
+            "sql-kai", "schema", "vuln", "users", "--table", "posts"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn parse_error_hints_cover_local_sql_conflict_query_and_tables() {
+        let known = subcommand_names();
+
+        // --local на прямой подкоманде → подсказка с исправленной командой без --local
+        let raw = preprocess(args(&["sql-kai", "schema", "demo", "--local"]), &known);
+        let err = Cli::command().try_get_matches_from(&raw).unwrap_err();
+        let hint = parse_error_hint(&err, &raw).expect("подсказка про --local");
+        assert!(hint.contains("`sql-kai schema`"), "{hint}");
+        assert!(hint.contains("sql-kai schema demo"), "{hint}");
+        assert!(!hint.ends_with("--local"), "{hint}");
+
+        // Конфликт позиционного SQL и -c на q
+        let raw_conflict = preprocess(
+            args(&["sql-kai", "demo", "SELECT 1", "-c", "SELECT 2"]),
+            &known,
+        );
+        let err_conflict = Cli::command()
+            .try_get_matches_from(&raw_conflict)
+            .unwrap_err();
+        let hint_conflict =
+            parse_error_hint(&err_conflict, &raw_conflict).expect("подсказка про конфликт SQL");
+        assert!(hint_conflict.contains("-c/--sql"), "{hint_conflict}");
+
+        // Конфликт форматов (--json --csv) на q не должен выдавать подсказку про SQL
+        let raw_fmt = preprocess(args(&["sql-kai", "q", "demo", "--json", "--csv"]), &known);
+        let err_fmt = Cli::command().try_get_matches_from(&raw_fmt).unwrap_err();
+        assert!(parse_error_hint(&err_fmt, &raw_fmt).is_none());
+
+        // --query на q и --table на tables
+        let raw_query = preprocess(args(&["sql-kai", "demo", "--query", "SELECT 1"]), &known);
+        let err_query = Cli::command().try_get_matches_from(&raw_query).unwrap_err();
+        let hint_query = parse_error_hint(&err_query, &raw_query).expect("подсказка про --query");
+        assert!(hint_query.contains("-c`/`--sql"), "{hint_query}");
+
+        let raw_table = preprocess(
+            args(&["sql-kai", "tables", "demo", "--table", "users"]),
+            &known,
+        );
+        let err_table = Cli::command().try_get_matches_from(&raw_table).unwrap_err();
+        let hint_table = parse_error_hint(&err_table, &raw_table).expect("подсказка про --table");
+        assert!(
+            hint_table.contains("sql-kai schema <alias> <table_name>"),
+            "{hint_table}"
+        );
+
+        // --json конверт ошибки разбора несёт подсказку в массиве warning
+        let raw_json = preprocess(
+            args(&["sql-kai", "schema", "demo", "--local", "--json"]),
+            &known,
+        );
+        let err_json = Cli::command().try_get_matches_from(&raw_json).unwrap_err();
+        let json_out = render_parse_error_json(&err_json, &raw_json, |_| false);
+        let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(v["exit"], 2);
+        assert_eq!(v["command"], "schema");
+        assert_eq!(v["error"]["kind"], "usage");
+        let warnings = v["warning"].as_array().expect("warning array");
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .contains("sql-kai schema demo --json")),
+            "{json_out}"
+        );
     }
 }

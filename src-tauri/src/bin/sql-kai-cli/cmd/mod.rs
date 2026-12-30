@@ -1,6 +1,7 @@
 //! Подкоманды sql-kai: по модулю на команду — clap-структуры аргументов и `run()`.
 
 pub mod completion;
+pub mod diff;
 pub mod discover;
 pub mod doctor;
 pub mod exec;

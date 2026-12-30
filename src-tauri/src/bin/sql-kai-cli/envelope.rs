@@ -69,17 +69,28 @@ fn render(
     serde_json::to_string_pretty(&env).expect("конверт сериализуется")
 }
 
+pub fn render_result(command: &str, exit: u8, data: Value, warning: &[String]) -> String {
+    render(command, exit, data, warning, None)
+}
+
+#[cfg(test)]
 fn render_success(command: &str, data: Value, warning: &[String]) -> String {
-    render(command, 0, data, warning, None)
+    render_result(command, 0, data, warning)
+}
+
+/// Результат под `--json` с явным кодом выхода без ошибки (например `diff`:
+/// exit 0 — совпало, exit 1 — есть расхождения, `error: null`).
+pub fn print_result(exit: u8, data: Value, warning: &[String]) {
+    println!(
+        "{}",
+        render_result(json_command().unwrap_or_default(), exit, data, warning)
+    );
 }
 
 /// Успех под `--json`: данные команды — в `data`, код 0. Зовётся только в
 /// JSON-ветке команды; `warning` — то, что в текстовом режиме ушло бы в stderr.
 pub fn print_success(data: Value, warning: &[String]) {
-    println!(
-        "{}",
-        render_success(json_command().unwrap_or_default(), data, warning)
-    );
+    print_result(0, data, warning);
 }
 
 /// [`print_success`] для сериализуемых структур команды, без предупреждений.
@@ -240,6 +251,18 @@ mod tests {
         let out = render_failure("q", 1, "read_only", "m", &["hint: --write".into()]);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["warning"], json!(["hint: --write"]));
+    }
+
+    #[test]
+    fn result_envelope_supports_nonzero_exit_without_error() {
+        let out = render_result("diff", 1, json!({"equal": false}), &["incomplete".into()]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["command"], "diff");
+        assert_eq!(v["exit"], 1);
+        assert_eq!(v["data"]["equal"], false);
+        assert_eq!(v["warning"], json!(["incomplete"]));
+        assert!(v["error"].is_null());
     }
 
     #[test]
